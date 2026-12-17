@@ -1,4 +1,34 @@
-# Playground validation — updated 23 September 2026
+# Playground validation — updated 25 October 2026
+
+## Animated knights: local validation and graphics limits
+
+The client now loads the unchanged full-detail `/knight.glb` before enabling admission. Each character owns its mixer, skeletons and material copies, while geometry and textures are shared. Idle, in-place forward/reversed run, velocity-sampled flight and post-animation chest/head aim are integrated; simulation, collider dimensions, prediction, interpolation and protocol remain unchanged. Death freezes/dims the last pose; respawn protection adds cyan emission. Missing assets block connection rather than restoring box characters.
+
+`bun run check` passed formatting, strict TypeScript, package boundaries and **100 unit/integration tests (3,417 assertions)**. Eight knight clip regression tests contribute 50 assertions for standing offsets, root-motion removal, gait bob, jump lift, stride speed, preserved limb animation and actionable content failures. The production build ships `knight.glb`, with no `.blend` source in `dist/client`; compatibility mode and WebGL-failure paths do not download the model. The existing client-code bundle advisory remains, and the separate 81.4 MiB asset exceeds the initial 10 MB cold-transfer hypothesis.
+
+The final complete built-preview matrices passed **25/25 in Chromium and 25/25 in Firefox**, with no skips or flaky results. Earlier Firefox attempts each passed 24/25: the first exposed the aim test comparing authority before a focus-click input had retired; the second failed the camera/jet flight setup. The aim fixture now waits for the rightward baseline to retire the focus-click command. The camera fixture now waits for an actual open takeoff column rather than assuming 600 ms of movement clears the spawn platform. These changes retain the original gameplay assertions, including the four-second flight expectation. Both final matrices include real-bone aiming, reverse locomotion, flight, lifecycle, independent ownership and reconnect cases.
+
+Default headless Chromium selected SwiftShader and repeatedly starved synchronization; its broad failing attempt was stopped after ten minutes. `DERP_CHROMIUM_GPU=1` selects native ANGLE GLES on this Linux ARM64 host (Mesa Apple M1 Max) for Chromium tests and soak only. No model decimation, smaller textures, mock gameplay assets or relaxed timing/correction gates were used.
+
+WebKit's default installation failed to start because this Arch host lacks its expected ICU 74, libxml2 and Flite libraries. Ubuntu ARM64 compatibility packages were extracted into an isolated user cache; no system packages were replaced. The same installed WebKit 2.53.3 binary then ran the full suite through a temporary launcher: **4/25 passed, 21 failed**, primarily admission/synchronization timeouts. The real GLB loaded and reported the native `Apple GPU`, but a focused probe observed frame gaps up to **10,266 ms**. Scoped instrumentation recorded a 5 ms character clone and a 225 ms render call while another probe still saw a 4,190 ms frame gap. Waiting ten seconds after readiness before connecting also left snapshots 9,504 ms stale after the first live animation frame; the native rendering/compositor bottleneck is not localized. This is a failed WebKit gameplay verification, not a compatibility pass or evidence that an asset fallback is acceptable. Instrumentation and temporary launch scripts were removed.
+
+Actual two-player preview smoke captured textured idle, opposite-travel aiming, airborne/jets, eliminated/protected poses and the retained collision ghost. Both pages requested the GLB exactly once, including a reconnect, with no browser errors. Measured head world directions followed aim; the root followed the last presented collider center. Tests compare against the captured presentation center, not a potentially newer reconciled prediction sampled between animation frames.
+
+The full-detail Chromium rehearsal `DERP_CHROMIUM_GPU=1 bun run soak 60 --jets --carbine --duel` passed every existing correctness and revised bounded-resource gate: **60.636 seconds**, one reset, one rejoin, and one death/respawn for each player. Source fingerprint remained `2f13117be126c85e969d1573774d83a19fdf65a04aed870ecbc8daf18b0ca989`; browser errors, event gaps, duplicate events and capacity drops were zero. This short run is not a new 30-minute acceptance or representative-device performance claim.
+
+| Rehearsal measure | Observed | Existing gate |
+| --- | --- | --- |
+| Worst sampled server work p95 / p99 | 2.044 / 5.009 ms | ≤8 / ≤12 ms |
+| Position / ordinary / thrust correction p95 | 0 / 0 / 0 units | <0.08 units |
+| Aim correction p95 / maximum | 0 / 0 steps | p95 = 0 |
+| Worst sampled upstream / downstream | 7.313 / 40.285 kB/s | ≤8 / ≤64 kB/s |
+| Post-warm-up server RSS median growth | -0.391 MiB | <32 MiB alarm |
+| Final frame p95, P1 / P2 | 16.8 / 33.3 ms | Reported, not a GPU acceptance gate |
+| Final frame maximum, P1 / P2 | 66.7 / 483.3 ms | Reported, including page-rejoin startup |
+
+Both final pages retained two mixers, 38 skinned objects, 98 bone nodes and 38 owned character materials; nineteen shared geometries and three atlas textures remained shared. Renderer totals were 95 tracked geometries, 32 GPU geometries, 42 textures, seven programs, 90 top-level objects and 270 graph objects. Assigned scene materials varied with the existing combat pool; all character-aware static/resource ceilings passed.
+
+Evidence: `artifacts/knight-live-smoke.json`, `artifacts/knight-live-{idle,backpedal,airborne,jets,ghost,dead,protected}.png`, `artifacts/knight-webkit-{probe,profile,settle}.json`, and `artifacts/playground-duel-lab-v1-soak-60s-1792929847643/`. The GLB remains 1,255,956 triangles and 19 material draws per character. Full WebKit gameplay, lower-end devices, real Safari, cold network transfer, sustained native GPU performance and simultaneous human play remain unverified; reducing asset fidelity requires a separate approved asset change.
 
 ## Authoritative duel lab: automated acceptance passed
 

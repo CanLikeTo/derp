@@ -17,6 +17,9 @@ interface RemoteDiagnostic {
   serverTick: number;
   predicted?: { x: number };
   players: { id: string; x: number }[];
+  characters: {
+    asset: { state: "loading" | "ready" | "error"; error?: string };
+  };
 }
 class SmokeFailure extends Error {}
 function requireResult(condition: unknown, message: string): asserts condition {
@@ -34,6 +37,11 @@ function isDiagnostic(value: unknown): value is RemoteDiagnostic {
     typeof value.playerId === "string" &&
     typeof value.inputEpoch === "number" &&
     typeof value.serverTick === "number" &&
+    isObject(value.characters) &&
+    isObject(value.characters.asset) &&
+    ["loading", "ready", "error"].includes(
+      String(value.characters.asset.state),
+    ) &&
     (value.predicted === undefined ||
       (isObject(value.predicted) && typeof value.predicted.x === "number")) &&
     Array.isArray(value.players) &&
@@ -78,8 +86,22 @@ async function focus(page: Page) {
   }
   throw new SmokeFailure("Arena focus did not settle");
 }
+async function waitForCharacters(page: Page) {
+  await page.waitForFunction(() => !!Reflect.get(window, "__derp"));
+  await expect
+    .poll(async () => (await diagnostics(page)).characters.asset.state, {
+      timeout: 120_000,
+    })
+    .not.toBe("loading");
+  const asset = (await diagnostics(page)).characters.asset;
+  requireResult(
+    asset.state === "ready",
+    `Cannot load knight model: ${asset.error}`,
+  );
+}
 async function join(page: Page, origin: string) {
   await page.goto(`${origin}/?test=1`);
+  await waitForCharacters(page);
   await page.locator("#connect").click();
   await expect
     .poll(async () => !!(await diagnostics(page)).predicted, { timeout })
@@ -284,6 +306,7 @@ async function smoke() {
             stage = `${engine.name()} third rejection and seat reuse`;
             const third = await page();
             await third.goto(`${origin}/?test=1`);
+            await waitForCharacters(third);
             await third.locator("#connect").click();
             await expect(third.locator("#status")).toContainText("Room full", {
               timeout,
@@ -294,6 +317,7 @@ async function smoke() {
                 timeout,
               })
               .toBe(1);
+            await waitForCharacters(third);
             await third.locator("#reconnect").click();
             for (const participant of [first, third]) {
               await expect

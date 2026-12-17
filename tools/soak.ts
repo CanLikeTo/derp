@@ -32,6 +32,7 @@ async function fingerprint() {
     "tools/serve.ts",
     "tools/soak.ts",
     "tools/heap-profile.ts",
+    "assets/models/knight.glb",
   ];
   for (const directory of ["apps", "packages"])
     for await (const file of new Bun.Glob("*/src/*.{ts,css}").scan({
@@ -70,6 +71,15 @@ let report: Record<string, unknown> = {};
 async function join(page: Page) {
   await page.goto("http://127.0.0.1:4173/?test=1");
   page.on("pageerror", (error) => errors.push(error.message));
+  await page.waitForFunction(
+    () => {
+      const asset = window.__derp?.diagnostics().characters.asset;
+      if (asset?.state === "error") throw new Error(asset.error);
+      return asset?.state === "ready";
+    },
+    undefined,
+    { timeout: 120_000 },
+  );
   await page.locator("#connect").click();
   await page.waitForFunction(() => !!window.__derp?.diagnostics().predicted);
   await page.locator("#latency").selectOption("routine");
@@ -80,6 +90,76 @@ async function join(page: Page) {
 }
 async function read(page: Page): Promise<any> {
   return page.evaluate(() => window.__derp.diagnostics());
+}
+type RendererSample = {
+  renderer: Record<
+    | "players"
+    | "sceneObjects"
+    | "geometries"
+    | "trackedGeometries"
+    | "materials"
+    | "graphObjects"
+    | "textures"
+    | "directionLines"
+    | "reticles"
+    | "projectileSlots"
+    | "effectSlots"
+    | "programs",
+    number
+  >;
+  characters: {
+    asset: { state: string };
+    template: Record<
+      | "geometries"
+      | "materials"
+      | "textures"
+      | "skinnedMeshes"
+      | "bones"
+      | "graphObjects",
+      number
+    >;
+    players: unknown[];
+    mixers: number;
+    skinnedMeshes: number;
+    bones: number;
+    materials: number;
+    graphObjects: number;
+  };
+  resources: { listeners: number; domElements: number };
+};
+function rendererWithinBounds(client: RendererSample): boolean {
+  const r = client.renderer;
+  const c = client.characters;
+  const t = c.template;
+  const n = r.players;
+  return (
+    c.asset.state === "ready" &&
+    n <= 2 &&
+    t.geometries === 19 &&
+    t.materials === 19 &&
+    t.textures === 3 &&
+    t.skinnedMeshes === 19 &&
+    t.bones === 49 &&
+    c.players.length === n &&
+    c.mixers === n &&
+    c.skinnedMeshes === n * 19 &&
+    c.bones === n * 49 &&
+    c.materials === n * 19 &&
+    c.graphObjects === n * (t.graphObjects + 2) &&
+    r.sceneObjects <= 92 &&
+    r.geometries - t.geometries <= 41 &&
+    r.trackedGeometries - t.geometries <= 76 &&
+    r.materials - c.materials <= 26 &&
+    r.graphObjects - c.graphObjects <= 126 &&
+    r.textures <= t.textures + n * t.skinnedMeshes + 2 &&
+    r.directionLines === n &&
+    r.reticles === 1 &&
+    r.projectileSlots === 12 &&
+    r.effectSlots === 32 &&
+    r.programs <= 8 &&
+    client.resources.listeners <= 15 &&
+    client.resources.domElements <= 110
+  );
 }
 async function exerciseDuel() {
   for (const page of pages) {
@@ -238,6 +318,14 @@ try {
       args: [
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
+        ...(process.env.DERP_CHROMIUM_GPU === "1"
+          ? [
+              "--use-angle=gles",
+              "--use-gl=angle",
+              "--enable-gpu",
+              "--ignore-gpu-blocklist",
+            ]
+          : []),
       ],
     });
     browsers.push(browser);
@@ -370,8 +458,7 @@ try {
           client.renderer.reticles !== 1 ||
           client.renderer.projectileSlots !== 12 ||
           client.renderer.effectSlots !== 32 ||
-          client.renderer.materials > 26 ||
-          client.renderer.graphObjects > 126 ||
+          !rendererWithinBounds(client) ||
           client.resources.listeners > 15 ||
           client.resources.domElements > 110 ||
           client.combat.provisionals > 16 ||
@@ -501,21 +588,7 @@ try {
       !duel ||
       seconds < 1800 ||
       Object.values(lifeCounts).every((count) => count >= 30),
-    renderer: clients.every(
-      (client) =>
-        client.renderer.sceneObjects <= 92 &&
-        client.renderer.geometries <= 41 &&
-        client.renderer.trackedGeometries <= 76 &&
-        client.renderer.materials <= 26 &&
-        client.renderer.graphObjects <= 126 &&
-        client.renderer.directionLines === client.renderer.players &&
-        client.renderer.reticles === 1 &&
-        client.renderer.projectileSlots === 12 &&
-        client.renderer.effectSlots === 32 &&
-        client.renderer.programs <= 6 &&
-        client.resources.listeners <= 15 &&
-        client.resources.domElements <= 110,
-    ),
+    renderer: clients.every(rendererWithinBounds),
   };
   report = {
     completed: true,

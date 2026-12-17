@@ -6,16 +6,52 @@ import { parseTrace, BUILD_ID, PROTOCOL_VERSION } from "@derp/protocol";
 import { test, expect, type Page } from "@playwright/test";
 import { cameraBounds } from "../../apps/client/src/camera";
 import {
+  aimQToRadians,
   initializePhysics,
   fixtureTrace,
   replay,
   type Trace,
   type PlayerState,
 } from "@derp/simulation";
+type XYZ = { x: number; y: number; z: number };
+type CharacterDiagnostic = {
+  id: string;
+  lifeId: number;
+  roomGeneration: number;
+  state: "dead" | "idle" | "run" | "airborne";
+  clip: string;
+  actionTime: number;
+  playbackDirection: -1 | 1;
+  facing: -1 | 1;
+  rootPosition: XYZ;
+  hipsOffset: XYZ;
+  headForward: XYZ;
+};
 type Diagnostic = {
   rules: { jetsEnabled: boolean };
   status: string;
   active: boolean;
+  characters: {
+    asset: {
+      state: "loading" | "ready" | "error";
+      url: string;
+      error?: string;
+    };
+    template: {
+      geometries: number;
+      materials: number;
+      textures: number;
+      skinnedMeshes: number;
+      bones: number;
+      graphObjects: number;
+    };
+    mixers: number;
+    skinnedMeshes: number;
+    bones: number;
+    materials: number;
+    graphObjects: number;
+    players: CharacterDiagnostic[];
+  };
   playerId: string;
   inputEpoch: number;
   serverTick: number;
@@ -37,6 +73,12 @@ type Diagnostic = {
     sceneObjects: number;
     projectileSlots: number;
     effectSlots: number;
+    geometries: number;
+    trackedGeometries: number;
+    textures: number;
+    materials: number;
+    graphObjects: number;
+    programs: number;
   };
   server: { shots: number; playerImpacts: number; capacityDrops: number };
   combat: {
@@ -63,6 +105,7 @@ type Diagnostic = {
   };
   corrections: { p95: number };
   camera: { left: number; right: number; bottom: number; top: number };
+  renderedPosition?: { x: number; y: number };
   aim: {
     pointerValid: boolean;
     reticleVisible: boolean;
@@ -87,8 +130,21 @@ declare global {
 }
 const diagnostics = (page: Page) =>
   page.evaluate(() => window.__derp.diagnostics());
+async function waitForCharacters(page: Page) {
+  await page.waitForFunction(() => !!window.__derp);
+  await page.waitForFunction(
+    () => window.__derp.diagnostics().characters.asset.state !== "loading",
+    undefined,
+    { timeout: 120_000 },
+  );
+  const asset = (await diagnostics(page)).characters.asset;
+  expect(asset.state, asset.error ?? "Knight model must be ready").toBe(
+    "ready",
+  );
+}
 async function join(page: Page) {
   await page.goto("/?test=1");
+  await waitForCharacters(page);
   await page
     .getByRole("button", { name: "Connect", exact: false })
     .first()
@@ -114,6 +170,57 @@ async function focus(page: Page) {
       return;
   }
   throw new Error("Playground focus did not settle on a stable input epoch");
+}
+function localCharacter(data: Diagnostic): CharacterDiagnostic {
+  const character = data.characters.players.find(
+    (player) => player.id === data.playerId,
+  );
+  if (!character) throw new Error(`Missing local knight for ${data.playerId}`);
+  return character;
+}
+function expectCharacterOwnership(data: Diagnostic, count: number) {
+  expect(data.characters.asset).toMatchObject({
+    state: "ready",
+    url: "/knight.glb",
+  });
+  expect(data.characters.template).toMatchObject({
+    geometries: 19,
+    materials: 19,
+    textures: 3,
+    skinnedMeshes: 19,
+    bones: 49,
+  });
+  expect(data.characters).toMatchObject({
+    mixers: count,
+    skinnedMeshes: 19 * count,
+    bones: 49 * count,
+    materials: 19 * count,
+    graphObjects: count * (data.characters.template.graphObjects + 2),
+  });
+  expect(data.characters.players).toHaveLength(count);
+  expect(data.renderer.players).toBe(count);
+  expect(data.renderer.directionLines).toBe(count);
+  expect(data.renderer.textures).toBeLessThanOrEqual(3 + count * 19 + 2);
+}
+function headAimDot(data: Diagnostic, character = localCharacter(data)) {
+  const angle = aimQToRadians(data.aim.predictedQ ?? data.predicted!.aimQ);
+  return (
+    character.headForward.x * Math.cos(angle) +
+    character.headForward.y * Math.sin(angle)
+  );
+}
+function expectColliderAlignment(data: Diagnostic) {
+  const character = localCharacter(data);
+  // Reconciliation and its visual smoothing can advance between RAF callbacks.
+  // Compare measured bones/root with the last presented collider center.
+  expect(data.renderedPosition).toBeDefined();
+  expect(
+    Math.abs(character.rootPosition.x - data.renderedPosition!.x),
+  ).toBeLessThan(0.05);
+  expect(
+    Math.abs(character.rootPosition.y - data.renderedPosition!.y),
+  ).toBeLessThan(0.05);
+  expect(character.rootPosition.z).toBeCloseTo(0.4, 5);
 }
 async function resetPlayground(page: Page) {
   await focus(page);
@@ -289,6 +396,20 @@ test("mouse aim predicts before authority, survives resize and clears on leave",
 
   await page.locator("#latency").selectOption("routine");
   await focus(page);
+  // focus() clicks the upper-left canvas and therefore changes aim. Retire that
+  // delayed input before comparing the next mouse move with its prior authority.
+  state = (await diagnostics(page)).predicted!;
+  const settleAfterTick = (await diagnostics(page)).predictedTick;
+  await aimAtWorld(page, state.x + 5, state.y);
+  await expect
+    .poll(async () => {
+      const data = await diagnostics(page);
+      return (
+        data.finalizedTick > settleAfterTick &&
+        Math.abs(data.aim.authoritativeQ ?? 99_999) < 100
+      );
+    })
+    .toBe(true);
   const beforeAuthority = (await diagnostics(page)).aim.authoritativeQ!;
   state = (await diagnostics(page)).predicted!;
   await aimAtWorld(page, state.x, 12);
@@ -322,12 +443,22 @@ test("mouse aim predicts before authority, survives resize and clears on leave",
     await expect
       .poll(async () => Math.abs((await diagnostics(page)).aim.predictedQ ?? 0))
       .toBeGreaterThan(32_600);
+    await expect
+      .poll(async () => headAimDot(await diagnostics(page)))
+      .toBeGreaterThan(0.99);
+    const beforeLeave = localCharacter(await diagnostics(page));
     const canvas = (await page.locator("#viewport canvas").boundingBox())!;
     await page.mouse.move(canvas.x - 4, canvas.y - 4);
     await expect
       .poll(async () => (await diagnostics(page)).aim.pointerValid)
       .toBe(false);
     expect((await diagnostics(page)).aim.reticleVisible).toBe(false);
+    expect(localCharacter(await diagnostics(page)).facing).toBe(
+      beforeLeave.facing,
+    );
+    await expect
+      .poll(async () => headAimDot(await diagnostics(page)))
+      .toBeGreaterThan(0.99);
   } finally {
     await otherContext.close();
   }
@@ -436,7 +567,7 @@ for (const preset of ["local", "routine", "degraded"] as const)
     page,
     context,
   }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(180_000);
     await join(page);
     const victim = await context.newPage();
     await join(victim);
@@ -497,6 +628,19 @@ for (const preset of ["local", "routine", "degraded"] as const)
     expect(dead.life.respawnAtTick).not.toBeNull();
     expect(dead.combat.localRespawns).toBe(0);
     await page.mouse.up({ button: "left" });
+    await expect
+      .poll(async () => localCharacter(await diagnostics(victim)).state)
+      .toBe("dead");
+    const frozen = localCharacter(await diagnostics(victim));
+    await victim.waitForTimeout(100);
+    const stillDead = localCharacter(await diagnostics(victim));
+    expect(stillDead.actionTime).toBe(frozen.actionTime);
+    expect(stillDead.headForward).toEqual(frozen.headForward);
+    expect(stillDead.facing).toBe(frozen.facing);
+    await test.info().attach(`dead-knight-${preset}`, {
+      body: await victim.locator("#viewport").screenshot(),
+      contentType: "image/png",
+    });
 
     await victim.bringToFront();
     await victim.locator("#viewport").click({ position: { x: 20, y: 20 } });
@@ -513,6 +657,13 @@ for (const preset of ["local", "routine", "degraded"] as const)
       .toContain("movement active");
     const revived = await diagnostics(victim);
     expect(revived.life).toMatchObject({ health: 100, lifeId: 2 });
+    expect(localCharacter(revived).lifeId).toBe(2);
+    expect(localCharacter(revived).state).not.toBe("dead");
+    expectCharacterOwnership(revived, 2);
+    await test.info().attach(`protected-knight-${preset}`, {
+      body: await victim.locator("#viewport").screenshot(),
+      contentType: "image/png",
+    });
     expect(revived.camera.bottom).toBeCloseTo(0, 2);
     expect((revived.camera.left + revived.camera.right) / 2).toBeCloseTo(
       revived.predicted!.x,
@@ -543,6 +694,7 @@ test("two identities, movement, third rejection, reset and released seat", async
   expect((await diagnostics(second)).playerId).not.toBe(firstId);
   const third = await context.newPage();
   await third.goto("/?test=1");
+  await waitForCharacters(third);
   await third.locator("#connect").click();
   await expect(third.locator("#status")).toContainText("Room full");
   await focus(page);
@@ -566,6 +718,7 @@ test("two identities, movement, third rejection, reset and released seat", async
   await expect
     .poll(async () => (await diagnostics(page)).players.length)
     .toBe(1);
+  await waitForCharacters(third);
   await third.locator("#reconnect").click();
   await expect
     .poll(async () => (await diagnostics(third)).players.length)
@@ -673,6 +826,11 @@ test("prediction precedes acknowledgement; latency, correction, blur and stall r
   await observer.close();
 });
 test("WebGL2 failure explains requirements", async ({ page }) => {
+  const models: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/knight.glb")
+      models.push(request.url());
+  });
   await page.addInitScript(() => {
     HTMLCanvasElement.prototype.getContext = (() => null) as never;
   });
@@ -680,6 +838,7 @@ test("WebGL2 failure explains requirements", async ({ page }) => {
   await expect(page.locator("#app")).toContainText(
     "WebGL2 and WebAssembly are required",
   );
+  expect(models).toEqual([]);
 });
 test("reload creates a fresh identity and preserves a usable connection", async ({
   page,
@@ -688,6 +847,7 @@ test("reload creates a fresh identity and preserves a usable connection", async 
   await focus(page);
   const old = (await diagnostics(page)).playerId;
   await page.reload();
+  await waitForCharacters(page);
   await page.locator("#connect").click();
   await focus(page);
   expect((await diagnostics(page)).playerId).not.toBe(old);
@@ -712,6 +872,7 @@ test("changing latency before the first hello preserves admission", async ({
   page,
 }) => {
   await page.goto("/?test=1");
+  await waitForCharacters(page);
   await page.locator("#latency").selectOption("degraded");
   await page.locator("#connect").click();
   await page.waitForFunction(
@@ -1066,6 +1227,7 @@ test("two players confirm jet mode; predicted fuel responds under latency and su
     ).toBe(true);
     const previousId = (await diagnostics(page)).playerId;
     await page.reload();
+    await waitForCharacters(page);
     await page.locator("#connect").click();
     await focus(page);
     expect((await diagnostics(page)).playerId).not.toBe(previousId);
@@ -1095,7 +1257,7 @@ test("camera follows each local player, keeps zoom, and realigns a stationary po
   page,
   context,
 }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(180_000);
   await join(page);
   const other = await context.newPage();
   await join(other);
@@ -1142,6 +1304,9 @@ test("camera follows each local player, keeps zoom, and realigns a stationary po
   expect(spanX).toBeCloseTo(24, 5);
   expect(spanY).toBeCloseTo(13.5, 5);
   await page.keyboard.up("KeyD");
+  await expect
+    .poll(async () => headAimDot(await diagnostics(page)))
+    .toBeGreaterThan(0.99);
 
   await runIntoWall(page, "KeyA");
   await expect(page.locator(".player-label.p2")).toBeHidden();
@@ -1173,7 +1338,10 @@ test("camera follows each local player, keeps zoom, and realigns a stationary po
 
   await setJets(page, true);
   await page.keyboard.down("KeyA");
-  await page.waitForTimeout(600);
+  // Launch from a measured open column, clear of the platform over spawn.
+  await page.waitForFunction(
+    () => window.__derp.diagnostics().predicted!.x < -10.5,
+  );
   await page.keyboard.up("KeyA");
   await expect
     .poll(async () => (await diagnostics(page)).predicted!.grounded)
@@ -1205,4 +1373,377 @@ test("camera follows each local player, keeps zoom, and realigns a stationary po
     .poll(async () => (await diagnostics(page)).camera)
     .toEqual(cameraBounds());
   await other.close();
+});
+
+test("knight loading blocks admission and a failed real asset is actionable", async ({
+  page,
+}) => {
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  await page.route("**/knight.glb", async (route) => {
+    await held;
+    await route.abort("failed");
+  });
+  try {
+    await page.goto("/?test=1");
+    await page.waitForFunction(() => !!window.__derp);
+    expect((await diagnostics(page)).characters.asset.state).toBe("loading");
+    await expect(page.locator("#status")).toContainText("Loading knight model");
+    await expect(page.locator("#connect")).toBeDisabled();
+    await expect(page.locator("#reconnect")).toBeDisabled();
+    expect((await diagnostics(page)).characters.players).toEqual([]);
+    expect((await diagnostics(page)).renderer.players).toBe(0);
+    release();
+    await expect
+      .poll(async () => (await diagnostics(page)).characters.asset.state)
+      .toBe("error");
+    await expect(page.locator("#status")).toContainText(
+      "Cannot load knight model (/knight.glb)",
+    );
+    await expect(page.locator("#status")).toContainText("Reload to try again.");
+    await expect(page.locator("#connect")).toBeDisabled();
+    await expect(page.locator("#reconnect")).toBeDisabled();
+    expect((await diagnostics(page)).renderer.players).toBe(0);
+  } finally {
+    release();
+  }
+});
+
+test("compatibility navigation never downloads a knight", async ({ page }) => {
+  const models: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/knight.glb")
+      models.push(request.url());
+  });
+  await page.goto("/?compat");
+  await expect(page.locator("#app")).toContainText('"gate":"browser-rapier"');
+  expect(models).toEqual([]);
+});
+
+test("real knights share art but own bones, face cursor, backpedal and survive reconnect", async ({
+  page,
+  context,
+}, testInfo) => {
+  let requests = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/knight.glb") requests++;
+  });
+  await join(page);
+  const other = await context.newPage();
+  try {
+    await join(other);
+    await expect
+      .poll(async () => (await diagnostics(page)).characters.mixers)
+      .toBe(2);
+    expectCharacterOwnership(await diagnostics(page), 2);
+    expectCharacterOwnership(await diagnostics(other), 2);
+    await focus(other);
+    let p = (await diagnostics(other)).predicted!;
+    await aimAtWorld(other, p.x + 5, p.y);
+    await expect
+      .poll(async () => localCharacter(await diagnostics(other)).facing)
+      .toBe(1);
+    await focus(page);
+    await expect
+      .poll(async () => (await diagnostics(page)).predicted!.grounded)
+      .toBe(true);
+    // Cross the low platforms with the existing traversal helper, then use the
+    // long open floor from the left wall for several uninterrupted run cycles.
+    await runIntoWall(page, "KeyA");
+    await expect
+      .poll(async () => (await diagnostics(page)).predicted!.grounded)
+      .toBe(true);
+    await expect
+      .poll(async () => (await diagnostics(page)).predicted!.vx)
+      .toBe(0);
+    p = (await diagnostics(page)).predicted!;
+    for (const [dx, dy, facing] of [
+      [5, 0, 1],
+      [4, 4, 1],
+      [4, -4, 1],
+      [-5, 0, -1],
+    ] as const) {
+      await aimAtWorld(page, p.x + dx, p.y + dy);
+      await expect
+        .poll(async () => localCharacter(await diagnostics(page)).facing)
+        .toBe(facing);
+      await expect
+        .poll(async () => headAimDot(await diagnostics(page)))
+        .toBeGreaterThan(0.99);
+    }
+    // Vertical quantization must retain the previous left yaw.
+    await aimAtWorld(page, p.x, p.y + 5);
+    await expect
+      .poll(async () => headAimDot(await diagnostics(page)))
+      .toBeGreaterThan(0.99);
+    expect(localCharacter(await diagnostics(page)).facing).toBe(-1);
+    await aimAtWorld(page, p.x - 5, p.y);
+    const independentData = await diagnostics(page);
+    const independent = independentData.characters.players.find(
+      (character) => character.id !== independentData.playerId,
+    )!;
+    await page.keyboard.down("KeyD");
+    try {
+      await expect
+        .poll(async () => localCharacter(await diagnostics(page)).state)
+        .toBe("run");
+      await expect
+        .poll(
+          async () => localCharacter(await diagnostics(page)).playbackDirection,
+        )
+        .toBe(-1);
+      const moving = await diagnostics(page);
+      expect(moving.predicted!.vx).toBeGreaterThan(0);
+      expectColliderAlignment(moving);
+      const offset = localCharacter(moving).hipsOffset;
+      for (let i = 0; i < 8; i++) {
+        await page.waitForTimeout(150);
+        const sample = await diagnostics(page);
+        expectColliderAlignment(sample);
+        expect(
+          Math.abs(localCharacter(sample).hipsOffset.x - offset.x),
+        ).toBeLessThan(0.05);
+        expect(
+          Math.abs(localCharacter(sample).hipsOffset.z - offset.z),
+        ).toBeLessThan(0.05);
+        const unchanged = sample.characters.players.find(
+          (character) => character.id === independent.id,
+        )!;
+        expect(unchanged.facing).toBe(independent.facing);
+        expect(unchanged.headForward.x).toBeCloseTo(
+          independent.headForward.x,
+          4,
+        );
+        expect(unchanged.headForward.y).toBeCloseTo(
+          independent.headForward.y,
+          4,
+        );
+        expect(unchanged.headForward.z).toBeCloseTo(
+          independent.headForward.z,
+          4,
+        );
+      }
+      await testInfo.attach("textured-backpedal", {
+        body: await page.locator("#viewport").screenshot(),
+        contentType: "image/png",
+      });
+      const position = (await diagnostics(page)).predicted!;
+      await aimAtWorld(page, position.x + 5, position.y);
+      await expect
+        .poll(
+          async () => localCharacter(await diagnostics(page)).playbackDirection,
+        )
+        .toBe(1);
+      expect((await diagnostics(page)).predicted!.vx).toBeGreaterThan(0);
+    } finally {
+      await page.keyboard.up("KeyD");
+    }
+    const idlePosition = (await diagnostics(page)).predicted!;
+    const beforeDeadZone = localCharacter(await diagnostics(page));
+    await aimAtWorld(page, idlePosition.x, idlePosition.y);
+    await page.waitForTimeout(100);
+    expect(localCharacter(await diagnostics(page)).facing).toBe(
+      beforeDeadZone.facing,
+    );
+    await expect
+      .poll(async () => headAimDot(await diagnostics(page)))
+      .toBeGreaterThan(0.99);
+    await expect
+      .poll(async () => localCharacter(await diagnostics(page)).state)
+      .toBe("idle");
+    await testInfo.attach("textured-idle-knights", {
+      body: await page.locator("#viewport").screenshot(),
+      contentType: "image/png",
+    });
+    // Remote aiming follows the sender, rather than the viewing page's pointer.
+    const sender = await diagnostics(page);
+    await expect
+      .poll(async () => {
+        const remote = (await diagnostics(other)).characters.players.find(
+          (character) => character.id === sender.playerId,
+        );
+        return remote
+          ? remote.headForward.x * localCharacter(sender).headForward.x +
+              remote.headForward.y * localCharacter(sender).headForward.y +
+              remote.headForward.z * localCharacter(sender).headForward.z
+          : -1;
+      })
+      .toBeGreaterThan(0.99);
+    await page.mouse.move(0, 0);
+    const retained = localCharacter(await diagnostics(page)).facing;
+    await page.locator("#debug").focus();
+    await page.waitForTimeout(100);
+    expect(localCharacter(await diagnostics(page)).facing).toBe(retained);
+    const resourcesBefore = (await diagnostics(page)).renderer;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await resetPlayground(page);
+      const before = localCharacter(await diagnostics(page));
+      await resetPlayground(page);
+      await expect
+        .poll(
+          async () => localCharacter(await diagnostics(page)).roomGeneration,
+        )
+        .toBeGreaterThan(before.roomGeneration);
+      await page.locator("#disconnect").click();
+      await expect
+        .poll(async () => (await diagnostics(page)).characters.mixers)
+        .toBe(0);
+      await waitForCharacters(page);
+      await page.locator("#connect").click();
+      await expect
+        .poll(async () => (await diagnostics(page)).characters.mixers)
+        .toBe(2);
+      expectCharacterOwnership(await diagnostics(page), 2);
+      const resourcesAfter = (await diagnostics(page)).renderer;
+      expect(resourcesAfter.trackedGeometries).toBe(
+        resourcesBefore.trackedGeometries,
+      );
+      expect(resourcesAfter.geometries).toBe(resourcesBefore.geometries);
+      expect(resourcesAfter.materials).toBe(resourcesBefore.materials);
+      expect(resourcesAfter.graphObjects).toBe(resourcesBefore.graphObjects);
+      expect(resourcesAfter.textures).toBeLessThanOrEqual(
+        resourcesBefore.textures,
+      );
+    }
+    expect(requests).toBe(1);
+  } finally {
+    await other.close();
+  }
+});
+
+test("physical jump and jet flight sample real bones without a second root jump", async ({
+  page,
+}, testInfo) => {
+  await join(page);
+  await focus(page);
+  await setJets(page, true);
+  await expect
+    .poll(async () => (await diagnostics(page)).predicted!.grounded)
+    .toBe(true);
+  const standing = localCharacter(await diagnostics(page)).hipsOffset;
+  await page.keyboard.down("Space");
+  await page.keyboard.up("Space");
+  const risingHandle = await page.waitForFunction(() => {
+    const data = window.__derp.diagnostics();
+    const knight = data.characters.players.find(
+      (character) => character.id === data.playerId,
+    );
+    return data.predicted &&
+      data.predicted.vy > 1 &&
+      knight?.state === "airborne"
+      ? data
+      : false;
+  });
+  const rising = (await risingHandle.jsonValue()) as Diagnostic;
+  expectColliderAlignment(rising);
+  expect(localCharacter(rising).clip).toBe("jump");
+  expect(localCharacter(rising).actionTime).toBeGreaterThanOrEqual(23 / 30);
+  expect(localCharacter(rising).actionTime).toBeLessThan(32 / 30);
+  const fallingHandle = await page.waitForFunction(() => {
+    const data = window.__derp.diagnostics();
+    return data.predicted && !data.predicted.grounded && data.predicted.vy < -1
+      ? data
+      : false;
+  });
+  const falling = (await fallingHandle.jsonValue()) as Diagnostic;
+  expectColliderAlignment(falling);
+  expect(localCharacter(falling).state).toBe("airborne");
+  expect(localCharacter(falling).actionTime).toBeGreaterThan(32 / 30);
+  expect(
+    Math.abs(
+      localCharacter(falling).hipsOffset.y -
+        localCharacter(rising).hipsOffset.y,
+    ),
+  ).toBeLessThan(0.05);
+  expect(
+    Math.abs(localCharacter(falling).hipsOffset.y - standing.y),
+  ).toBeLessThan(0.25);
+  await testInfo.attach("textured-falling-knight", {
+    body: await page.locator("#viewport").screenshot(),
+    contentType: "image/png",
+  });
+  await expect
+    .poll(async () => (await diagnostics(page)).predicted!.grounded)
+    .toBe(true);
+  await expect
+    .poll(async () => localCharacter(await diagnostics(page)).state)
+    .toBe("idle");
+  await page.keyboard.down("ShiftLeft");
+  try {
+    const thrustHandle = await page.waitForFunction(() => {
+      const data = window.__derp.diagnostics();
+      return data.predicted?.jetActive && data.predicted.vy > 0 ? data : false;
+    });
+    const thrust = (await thrustHandle.jsonValue()) as Diagnostic;
+    expect(localCharacter(thrust).state).toBe("airborne");
+    expect(localCharacter(thrust).actionTime).toBeLessThanOrEqual(32 / 30);
+    expectColliderAlignment(thrust);
+  } finally {
+    await page.keyboard.up("ShiftLeft");
+  }
+});
+
+test("walking off real terrain enters falling pose and wall contact selects idle", async ({
+  page,
+}) => {
+  await join(page);
+  await setJets(page, true);
+  await expect
+    .poll(async () => (await diagnostics(page)).predicted!.grounded)
+    .toBe(true);
+  // Land on the first low obstacle instead of trying to run through it to
+  // the distant climbing route. Jump plus jets clears its near edge.
+  await page.keyboard.down("KeyD");
+  try {
+    await page.waitForFunction(
+      () => window.__derp.diagnostics().predicted!.x > -6.5,
+    );
+    await page.keyboard.down("Space");
+    await page.keyboard.down("ShiftLeft");
+    await page.waitForFunction(
+      () => window.__derp.diagnostics().predicted!.x > -4.5,
+    );
+  } finally {
+    await page.keyboard.up("KeyD");
+    await page.keyboard.up("Space");
+    await page.keyboard.up("ShiftLeft");
+  }
+  await expect
+    .poll(async () => {
+      const player = (await diagnostics(page)).predicted!;
+      return player.grounded && player.y > 2;
+    })
+    .toBe(true);
+  await page.keyboard.down("KeyD");
+  try {
+    const observation = await page.waitForFunction(() => {
+      const data = window.__derp.diagnostics();
+      return data.predicted &&
+        !data.predicted.grounded &&
+        data.predicted.vy < -0.5
+        ? data
+        : false;
+    });
+    const walkoff = (await observation.jsonValue()) as Diagnostic;
+    expect(localCharacter(walkoff).state).toBe("airborne");
+    expect(localCharacter(walkoff).actionTime).toBeGreaterThanOrEqual(32 / 30);
+    expectColliderAlignment(walkoff);
+  } finally {
+    await page.keyboard.up("KeyD");
+  }
+  await runIntoWall(page, "KeyD");
+  await expect
+    .poll(async () => (await diagnostics(page)).predicted!.grounded)
+    .toBe(true);
+  await focus(page);
+  await page.keyboard.down("KeyD");
+  try {
+    await expect
+      .poll(async () => (await diagnostics(page)).predicted!.vx)
+      .toBe(0);
+    await expect
+      .poll(async () => localCharacter(await diagnostics(page)).state)
+      .toBe("idle");
+  } finally {
+    await page.keyboard.up("KeyD");
+  }
 });

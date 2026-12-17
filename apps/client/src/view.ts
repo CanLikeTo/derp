@@ -10,31 +10,24 @@ import type { ProjectileView } from "@derp/protocol";
 import type { CameraBounds } from "./camera";
 import type { WorldPoint } from "./input";
 import type { EffectView } from "./combat";
+import { loadKnight, KnightCharacter, type KnightAsset } from "./knight";
 export class View {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
   camera = new THREE.OrthographicCamera(-12, 12, 13.5, 0, 0.1, 100);
-  private meshes = new Map<string, THREE.Mesh>();
+  private characters = new Map<string, KnightCharacter>();
+  private asset: KnightAsset | undefined;
+  private loading: Promise<void> | undefined;
+  private assetState: "loading" | "ready" | "error" = "loading";
+  private assetError: string | undefined;
+  private disposed = false;
   private directions = new Map<string, THREE.Line>();
   private labels = new Map<string, HTMLDivElement>();
-  private playerGeometry = new THREE.BoxGeometry(
+  private debugBoxGeometry = new THREE.BoxGeometry(
     MOVEMENT.width,
     MOVEMENT.height,
     0.6,
   );
-  private materials = [
-    new THREE.MeshStandardMaterial({ color: "#dcff63", roughness: 0.65 }),
-    new THREE.MeshStandardMaterial({ color: "#ff916c", roughness: 0.65 }),
-  ];
-  private deadMaterial = new THREE.MeshStandardMaterial({
-    color: "#777d79",
-    roughness: 0.9,
-  });
-  private shieldMaterial = new THREE.MeshStandardMaterial({
-    color: "#6fe9ff",
-    roughness: 0.55,
-    wireframe: true,
-  });
   private directionGeometry = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 0, 0),
     new THREE.Vector3(1.5, 0, 0),
@@ -44,7 +37,7 @@ export class View {
     new THREE.LineBasicMaterial({ color: "#ff916c" }),
   ];
   private ghost = new THREE.Mesh(
-    this.playerGeometry,
+    this.debugBoxGeometry,
     new THREE.MeshBasicMaterial({
       color: "#f7f7e9",
       wireframe: true,
@@ -178,12 +171,55 @@ export class View {
     const width = this.host.clientWidth;
     this.renderer.setSize(width, (width * 9) / 16, false);
   }
+  get charactersReady() {
+    return this.assetState === "ready" && !this.disposed;
+  }
+  loadCharacters(): Promise<void> {
+    return (this.loading ??= this.prepareCharacters());
+  }
+  private async prepareCharacters() {
+    let asset: KnightAsset | undefined;
+    const warmup = new THREE.Scene();
+    try {
+      asset = await loadKnight();
+      if (this.disposed) {
+        asset.dispose();
+        return;
+      }
+      for (const texture of asset.textures) this.renderer.initTexture(texture);
+      for (const object of this.scene.children)
+        if (object instanceof THREE.Light) warmup.add(object.clone());
+      warmup.add(asset.template);
+      await this.renderer.compileAsync(warmup, this.camera);
+      if (this.disposed) {
+        warmup.remove(asset.template);
+        asset.dispose();
+        return;
+      }
+      this.renderer.render(warmup, this.camera);
+      this.renderer.render(this.scene, this.camera);
+      warmup.remove(asset.template);
+      for (const skeleton of asset.skeletons) skeleton.dispose();
+      this.asset = asset;
+      this.assetState = "ready";
+    } catch (error) {
+      if (asset) {
+        warmup.remove(asset.template);
+        asset.dispose();
+      }
+      this.assetState = "error";
+      this.assetError = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
   draw(
     players: PlayerState[],
     localId: string,
     authoritative: PlayerState | undefined,
     debug: boolean,
     bounds: CameraBounds,
+    deltaSeconds: number,
+    roomGeneration: number,
     reticleTarget?: WorldPoint,
     reticleVisible = false,
     projectiles: ProjectileView[] = [],
@@ -191,6 +227,8 @@ export class View {
     renderTick = 0,
     localTick = renderTick,
   ) {
+    if (players.length && !this.charactersReady)
+      throw new Error("Knight asset is not ready");
     this.camera.left = bounds.left;
     this.camera.right = bounds.right;
     this.camera.top = bounds.top;
@@ -199,25 +237,23 @@ export class View {
     const spanX = bounds.right - bounds.left;
     const spanY = bounds.top - bounds.bottom;
     const ids = new Set(players.map((player) => player.id));
-    for (const [id, mesh] of this.meshes)
+    for (const [id, character] of this.characters)
       if (!ids.has(id)) {
-        this.scene.remove(mesh);
+        this.scene.remove(character.root);
+        character.dispose();
         const direction = this.directions.get(id);
         if (direction) this.scene.remove(direction);
-        this.meshes.delete(id);
+        this.characters.delete(id);
         this.directions.delete(id);
         this.labels.get(id)?.remove();
         this.labels.delete(id);
       }
     for (const player of players) {
-      let mesh = this.meshes.get(player.id);
-      if (!mesh) {
-        mesh = new THREE.Mesh(
-          this.playerGeometry,
-          this.materials[player.slot - 1]!,
-        );
-        this.meshes.set(player.id, mesh);
-        this.scene.add(mesh);
+      let character = this.characters.get(player.id);
+      if (!character) {
+        character = new KnightCharacter(this.asset!);
+        this.characters.set(player.id, character);
+        this.scene.add(character.root);
         const direction = new THREE.Line(
           this.directionGeometry,
           this.directionMaterials[player.slot - 1]!,
@@ -229,14 +265,8 @@ export class View {
         this.host.append(label);
         this.labels.set(player.id, label);
       }
-      mesh.position.set(player.x, player.y, 0.4);
       const playerTick = player.id === localId ? localTick : renderTick;
-      mesh.material =
-        player.health === 0
-          ? this.deadMaterial
-          : player.spawnProtectedUntilTick > playerTick
-            ? this.shieldMaterial
-            : this.materials[player.slot - 1]!;
+      character.update(player, deltaSeconds, playerTick, roomGeneration);
       const direction = this.directions.get(player.id)!;
       direction.visible = player.health > 0;
       direction.position.set(player.x, player.y, 0.9);
@@ -296,6 +326,36 @@ export class View {
     }
     this.renderer.render(this.scene, this.camera);
   }
+  characterDiagnostics() {
+    const instances = [...this.characters.values()];
+    const aggregate = {
+      mixers: 0,
+      skinnedMeshes: 0,
+      bones: 0,
+      materials: 0,
+      graphObjects: 0,
+    };
+    for (const character of instances)
+      for (const key of Object.keys(aggregate) as (keyof typeof aggregate)[])
+        aggregate[key] += character.metrics[key];
+    return {
+      asset: {
+        state: this.assetState,
+        url: "/knight.glb" as const,
+        ...(this.assetError ? { error: this.assetError } : {}),
+      },
+      template: this.asset?.metrics ?? {
+        geometries: 0,
+        materials: 0,
+        textures: 0,
+        skinnedMeshes: 0,
+        bones: 0,
+        graphObjects: 0,
+      },
+      ...aggregate,
+      players: instances.map((character) => character.diagnostics()),
+    };
+  }
   counts() {
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
@@ -314,11 +374,9 @@ export class View {
           materials.add(material);
       }
     });
-    materials.add(this.deadMaterial);
-    materials.add(this.shieldMaterial);
     materials.add(this.effectMaterials.protected);
     return {
-      players: this.meshes.size,
+      players: this.characters.size,
       directionLines: this.directions.size,
       reticles: 1,
       projectileSlots: this.projectileMeshes.length,
@@ -328,6 +386,7 @@ export class View {
       visibleEffects: this.effectMeshes.filter((mesh) => mesh.visible).length,
       labels: this.labels.size,
       geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
       trackedGeometries: geometries.size,
       materials: materials.size,
       programs: this.renderer.info.programs?.length ?? 0,
@@ -336,6 +395,14 @@ export class View {
     };
   }
   dispose() {
+    this.disposed = true;
+    for (const character of this.characters.values()) {
+      this.scene.remove(character.root);
+      character.dispose();
+    }
+    this.characters.clear();
+    this.asset?.dispose();
+    this.asset = undefined;
     this.observer.disconnect();
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
@@ -354,10 +421,14 @@ export class View {
     });
     for (const geometry of geometries) geometry.dispose();
     for (const material of materials) material.dispose();
-    this.deadMaterial.dispose();
-    this.shieldMaterial.dispose();
     this.effectMaterials.protected.dispose();
-    this.renderer.dispose();
+    // compileAsync still consults renderer-owned programs while awaiting the GPU.
+    if (this.loading && this.assetState === "loading")
+      void this.loading.then(
+        () => this.renderer.dispose(),
+        () => this.renderer.dispose(),
+      );
+    else this.renderer.dispose();
     for (const label of this.labels.values()) label.remove();
     this.renderer.domElement.remove();
   }

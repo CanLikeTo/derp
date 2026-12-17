@@ -1,6 +1,6 @@
 # dERP — local authoritative duel playground
 
-A responsive, server-authoritative two-player foundation for a deeply unserious arena platformer. This build has two boxes, solid platforms, and useful diagnostics. Explosions come later.
+A responsive, server-authoritative two-player foundation for a deeply unserious arena platformer. This build has animated, cursor-facing knights, solid platforms, and useful diagnostics. Explosions come later.
 
 ## Run it
 
@@ -18,6 +18,18 @@ Open **http://127.0.0.1:5173** in two windows. Click **Connect** in each, then c
 Stop with Ctrl+C; the supervisor stops both Bun and Vite. All listeners bind to `127.0.0.1`, and occupied ports fail instead of being changed silently. Do not add tunnels, port forwarding, public binds, or expose this unauthenticated development build online. For invited remote testers, use the separate [Debian VPS deployment](docs/DEPLOYMENT.md): built assets behind HTTPS/Basic auth, with administration exclusively through native Tailscale SSH.
 
 Vite reloads browser changes. Restart `bun run dev` after changing server/shared simulation code, then reconnect the windows. The server intentionally does not use Bun watch mode: a startup failure must exit and clean up the other process.
+
+## Model assets
+
+`assets/blend/knight.blend` is the editable knight source. `assets/models/knight.glb` is its self-contained glTF 2.0 runtime export. Vite serves/copies only `assets/models` as public assets; `/knight.glb` loads once per page, before connection is enabled. Loading errors block admission and explain how to recover. Authoring `.blend` files are not shipped.
+
+The export contains only the knight: one skinned mesh with 19 material primitives, a 49-joint skeleton, and embedded 4096² base-color, tangent-normal, and roughness atlases. Blender-only texture projection and procedural surface detail are baked into these textures; view-dependent shading becomes a static approximation. Studio cameras, lights, floor, archived geometry, and Mixamo reference rigs/actions are excluded. Coordinates use glTF's +Y-up convention; no optional compression decoder is required.
+
+Animation clip names: `idle`, `jump`, `left strafe`, `left strafe walking`, `left turn 90`, `right strafe`, `right strafe walking`, `right turn 90`, `standard run`, and `walking`. The client selects idle, in-place run (reversed for backpedaling), and velocity-sampled flight from jump. Knights stay upright, turn immediately toward their own aim, and layer chest/head elevation after animation. Physics remains responsible for translation and the entire jump trajectory. Each player owns its skeleton, mixer, and material copies while geometry/textures are shared; dead poses freeze/dim and spawn protection adds cyan emission.
+
+This is a full-detail export, not a gameplay performance pass: 1,255,956 triangles, 19 material draws per knight, and 81.4 MiB. It requires hardware-accelerated rendering for usable gameplay on the local verification machine; default headless Chromium's SwiftShader path stalls and triggers the existing synchronization guards. Geometry/texture optimization remains a separate asset change before deploying many simultaneous instances.
+
+`assets/blend/knight-lowpoly.blend` is a separate editable low-poly variant, exported as `assets/models/knight-lowpoly.glb`. Blender's bind-space Collapse Decimate pass reduces it to 62,797 triangles (95% fewer), with an 18.1 MiB GLB. It retains the 49-joint rig, all ten animation clips with matching durations, nineteen material primitives, UVs/skin weights, and the three original 4096² texture atlases. The original assets and the client's `/knight.glb` selection are unchanged. The variant was re-imported in Blender to check animated deformation; idle/run/jump preview renders and verification records are under `artifacts/knight-lowpoly/`. Texture resolution and material draw count have not been reduced.
 
 ## Commands
 
@@ -54,6 +66,8 @@ bun run test:e2e
 
 Linux CI may need `bunx playwright install --with-deps chromium firefox webkit`. Browser tests and the soak start/stop their own servers, so close existing dev/preview sessions first. Run checks sequentially with the soak when they need its fixed ports. Ordinary integration tests use ephemeral loopback ports.
 
+On a Linux host with working hardware EGL/OpenGL ES, opt into native GPU rendering for Chromium verification with `DERP_CHROMIUM_GPU=1 bunx playwright test --project=chromium` or `DERP_CHROMIUM_GPU=1 bun run soak 60 --jets --carbine --duel`. The opt-in sets ANGLE GLES flags; it does not reduce the model, mock loading, or relax gameplay/resource gates. Firefox/WebKit retain their normal graphics selection. Browser cases allow real asset startup up to 120 seconds and report loading failures directly.
+
 ## What is authoritative?
 
 The server owns movement, aim, carbine cadence, projectile spawn/motion/collision, health, death, respawn, protection, jet rules/fuel, player identities, admission, and reset. Clients send one movement/jump/thrust/aim/fire intent for a target server tick, never a position, health, damage, or a client-selected delta-time. Simulation runs at 60 Hz and full snapshots at 20 Hz. Missing commands neutralize movement, jump, thrust, and fire while preserving the last authoritative aim. Late input cannot create a later shot.
@@ -72,7 +86,7 @@ The earlier jump-forgiveness soak exceeded the correction budget (0.1333-unit p9
 
 Two headless test browsers verify behavior and resource trends, not representative GPU performance or simultaneous human fun. Playwright WebKit is not real Safari. Read `docs/VALIDATION.md` for what was actually run and what remains unverified.
 
-The Rapier compatibility build embeds WASM and produces a bundle-size advisory (approximately 1 MB compressed for the whole initial client). This is below IDEA's initial 10 MB transfer hypothesis, but cold-start performance still needs real-device measurements.
+The Rapier compatibility build embeds WASM and produces a bundle-size advisory (approximately 1 MB compressed for the initial client code). The separately loaded 81.4 MiB knight means total cold transfer now exceeds IDEA's initial 10 MB hypothesis. Real-device loading and GPU performance still need measurement.
 
 ## Project boundaries
 

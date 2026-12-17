@@ -73,6 +73,7 @@ function start() {
     document.getElementById(id) as T;
   const viewport = element("viewport");
   const view = new View(viewport);
+  let disposed = false;
   const prediction = new Prediction(),
     interpolation = new Interpolation(),
     controls = new Controls(),
@@ -83,7 +84,7 @@ function start() {
   let socket: WebSocket | undefined,
     generation = 0,
     preset: Preset = "local";
-  let status = "Disconnected",
+  let status = "Loading knight model…",
     active = false,
     syncing = false,
     playerId = "",
@@ -111,6 +112,7 @@ function start() {
   let currentPointerTarget: WorldPoint | undefined,
     reticleVisible = false;
   let viewBounds: CameraBounds = cameraBounds();
+  let renderedPosition: WorldPoint | undefined;
   function renderedLocal() {
     if (!prediction.state) return;
     return {
@@ -239,6 +241,7 @@ function start() {
     note(reason);
   }
   function connect() {
+    if (!view.charactersReady || disposed) return;
     disconnect();
     setStatus("Connecting…");
     started = performance.now();
@@ -250,6 +253,7 @@ function start() {
       `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`,
     );
     socket = current;
+    refreshControlButtons();
     const ownGeneration = generation;
     current.addEventListener("open", () => {
       if (ownGeneration === generation)
@@ -608,6 +612,10 @@ function start() {
     viewport.focus();
   };
   function refreshControlButtons() {
+    element<HTMLButtonElement>("connect").disabled =
+      !view.charactersReady || !!socket;
+    element<HTMLButtonElement>("reconnect").disabled = !view.charactersReady;
+    element<HTMLButtonElement>("disconnect").disabled = !socket;
     const controlDisabled =
       !prediction.state || syncing || performance.now() - controlAt < 1000;
     element<HTMLButtonElement>("reset").disabled = controlDisabled;
@@ -712,8 +720,10 @@ function start() {
       predicted: prediction.state,
       authoritative: prediction.authoritative,
       camera: viewBounds,
+      renderedPosition,
       players: latest?.players ?? [],
       renderer: view.counts(),
+      characters: view.characterDiagnostics(),
       resources: {
         listeners: 11 + (socket ? 4 : 0),
         domElements: document.querySelectorAll("*").length,
@@ -771,13 +781,22 @@ function start() {
       ? `${data.corrections.p95.toFixed(4)} u`
       : "—";
     element("diagnostics").textContent = JSON.stringify(data, null, 2);
-    element<HTMLButtonElement>("connect").disabled = !!socket;
-    element<HTMLButtonElement>("disconnect").disabled = !socket;
     refreshControlButtons();
     if (syncing && performance.now() - syncAt > 2000)
       disconnect("Synchronization timed out; reconnect");
   }, 250);
-  let disposed = false;
+  setStatus("Loading knight model…");
+  void view.loadCharacters().then(
+    () => {
+      if (!disposed) setStatus("Disconnected");
+    },
+    (error: unknown) => {
+      if (!disposed)
+        setStatus(
+          `Cannot load knight model (/knight.glb): ${error instanceof Error ? error.message : String(error)}. Reload to try again.`,
+        );
+    },
+  );
   function frame(now: number) {
     if (disposed) return;
     const elapsed = now - lastFrame;
@@ -861,6 +880,7 @@ function start() {
         : undefined;
     currentPointerTarget = reticleTarget;
     const rendered = renderedLocal();
+    renderedPosition = rendered;
     const displayedAim =
       prediction.state && rendered
         ? pointer.sample(
@@ -881,6 +901,7 @@ function start() {
       players.push({
         ...prediction.state,
         spawnProtectedUntilTick: protectedUntilTick,
+        aimQ: displayedAim.aimQ,
         x: prediction.state.x + prediction.offset.x,
         y: prediction.state.y + prediction.offset.y,
       });
@@ -896,6 +917,8 @@ function start() {
       prediction.authoritative,
       element<HTMLInputElement>("debug").checked,
       viewBounds,
+      Math.max(0, Math.min(elapsed, 100)) / 1000,
+      latest?.roomGeneration ?? 0,
       reticleTarget,
       reticleVisible,
       combatView.projectiles,

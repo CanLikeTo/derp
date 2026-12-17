@@ -12,6 +12,7 @@ const proxy = {
 };
 export default defineConfig({
   root,
+  publicDir: fileURLToPath(new URL("../../assets/models", import.meta.url)),
   server: {
     host: "127.0.0.1",
     port: 5173,
